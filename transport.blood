@@ -1,0 +1,197 @@
+/// btadd transport: line-delimited JSON-RPC over the tadd daemon's Unix socket.
+namespace btadd
+
+/// An error message carried in `Result<_, Fail>`.
+@derive(std.Eq)
+pub struct Fail {
+    pub message: str,
+}
+
+/// Build a `Fail` from a message.
+pub fn fail_msg(m: str) -> Fail {
+    Fail { message: m.clone() }
+}
+
+/// One connection to the tadd daemon.
+pub struct Conn {
+    pub fd: std.os.Fd,
+}
+
+/// `$TADD_SOCK`, else `$XDG_RUNTIME_DIR/tadd/tadd.sock`, else `/tmp/tadd-<euid>/tadd.sock`.
+pub fn default_sock() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TADD_SOCK") {
+        .Some(v) => if v.is_empty() { runtime_sock() } else { v.trim() },
+        .None => runtime_sock(),
+    }
+}
+
+fn runtime_sock() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_RUNTIME_DIR") {
+        .Some(d) => if d.is_empty() { tmp_sock() } else { std.path.join(d.trim(), "tadd/tadd.sock") },
+        .None => tmp_sock(),
+    }
+}
+
+fn tmp_sock() -> str {
+    let uid: u32 = match std.os.current_euid() {
+        .Some(u) => u,
+        .None => 0,
+    }
+    "/tmp/tadd-$uid/tadd.sock"
+}
+
+pub fn connect(sock: str) -> Result<Conn, Fail> needs { std.os.Libc } {
+    try {
+        .Ok(Conn { fd: std.os.unix_connect(sock)? })
+    } catch {
+        std.os.Errno { code } => {
+            let e = std.os.Errno { code: code }
+            .Err(fail_msg("cannot connect to tadd at $sock: ${e.message()}"))
+        }
+    }
+}
+
+pub fn close(move conn: Conn) needs { std.os.Libc } {
+    let Conn { fd } = conn
+    std.os.close_quiet(move fd)
+}
+
+/// One request line: `{"id":N,"method":"...","params":{...}}\n`.
+pub fn request_line(id: u64, method: str, params: str) -> str {
+    let s = "{\"id\":$id,\"method\":${std.json.encode(method)},\"params\":"
+    s.push(params)
+    s.push("}\n")
+    s
+}
+
+fn response_id_is(line: str, id: u64) -> bool {
+    try {
+        let c = std.json.Cursor.new(line)
+        let got: Option<u64> = c.opt_u64("id")?
+        match got {
+            .Some(v) => v == id,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// Split `acc` into complete lines, keeping the unterminated tail.
+/// Returns the lines and replaces `acc` with the tail.
+fn take_lines(acc: std.bytes.Bytes) -> (Vec<str>, std.bytes.Bytes) {
+    let lines = Vec.new<str>()
+    let rest = std.bytes.Bytes.new()
+    let view: [u8] = acc.view_of()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < view.len() {
+        if view[i] == 10u8 {
+            let text = std.text.from_utf8_slice(view[start..i]) ?? ""
+            lines.push(text.trim())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < view.len() {
+        rest.push_bytes(view[start..view.len()])
+    }
+    (lines, rest)
+}
+
+/// Send one request and read lines until the response carrying `id` arrives.
+pub fn rpc(conn: Conn, id: u64, method: str, params: str) -> Result<str, Fail> needs { std.os.Libc } {
+    let line = request_line(id, method, params)
+    try {
+        std.os.send_all(conn.fd, line)?
+    } catch {
+        std.os.Errno { .. } => { return .Err(fail_msg("cannot write to the tadd daemon")) }
+    }
+    let buf: [u8; 65536] = [0u8; 65536]
+    let acc = std.bytes.Bytes.new()
+    let rounds: u64 = 0
+    while rounds < 100_000 {
+        rounds += 1
+        let got: u64 = try {
+            std.os.recv(conn.fd, mut buf)?
+        } catch {
+            std.os.Errno { .. } => { return .Err(fail_msg("cannot read from the tadd daemon")) }
+        }
+        if got == 0 {
+            return .Err(fail_msg("tadd daemon closed the connection"))
+        }
+        acc.push_bytes(buf[0..got])
+        let (lines, rest) = take_lines(acc)
+        acc = rest
+        for ln in lines {
+            if !ln.is_empty() && response_id_is(ln, id) {
+                return .Ok(ln.clone())
+            }
+        }
+    }
+    .Err(fail_msg("no response from the tadd daemon"))
+}
+
+/// Decode a tadd response: `ok: true` -> the raw `data` JSON, `ok: false` -> the error text.
+pub fn unwrap_response(line: str) -> Result<str, Fail> {
+    try {
+        let c = std.json.Cursor.new(line)
+        let ok: bool = c.opt_bool("ok")? ?? false
+        if !ok {
+            let msg: str = c.opt_str("error")? ?? "unknown error"
+            return .Err(fail_msg(msg.clone()))
+        }
+        let data: Option<std.json.Cursor> = c.opt_field("data")?
+        match data {
+            .Some(d) => {
+                let raw: [u8] = d.raw()?
+                .Ok(std.text.from_utf8_slice(raw)?)
+            }
+            .None => .Ok("null"),
+        }
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("tadd sent invalid JSON")),
+        std.Malformed { .. } => .Err(fail_msg("tadd sent invalid UTF-8")),
+    }
+}
+
+/// `rpc` + `unwrap_response`.
+pub fn call(conn: Conn, method: str, params: str) -> Result<str, Fail> needs { std.os.Libc } {
+    match rpc(conn, 1, method, params) {
+        .Ok(line) => unwrap_response(line),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Quote a string as a JSON string literal.
+pub fn q(s: str) -> str {
+    std.json.encode(s)
+}
+
+test "request_line builds a JSON-RPC request line" {
+    let line = request_line(1, "ping", "{}")
+    assert line == "{\"id\":1,\"method\":\"ping\",\"params\":{}}\n"
+}
+
+test "response_id_is matches only its own id" {
+    assert response_id_is("{\"id\":1,\"ok\":true,\"data\":{}}", 1)
+    assert !response_id_is("{\"id\":2,\"ok\":true,\"data\":{}}", 1)
+    assert !response_id_is("{\"event\":\"frame\",\"seq\":1}", 1)
+    assert !response_id_is("not json", 1)
+}
+
+test "unwrap_response returns data or the error text" {
+    assert unwrap_response("{\"id\":1,\"ok\":true,\"data\":{\"a\":1}}") == .Ok("{\"a\":1}")
+    assert unwrap_response("{\"id\":1,\"ok\":false,\"error\":\"no such pane\"}") == .Err(fail_msg("no such pane"))
+    assert unwrap_response("garbage") == .Err(fail_msg("tadd sent invalid JSON"))
+}
+
+test "take_lines splits complete lines and keeps the tail" {
+    let acc = std.bytes.Bytes.new()
+    acc.push_str("{\"a\":1}\n{\"b\":2}\n{\"c\":")
+    let (lines, rest) = take_lines(acc)
+    assert lines.len() == 2
+    assert lines[0] == "{\"a\":1}"
+    assert lines[1] == "{\"b\":2}"
+    assert (std.text.from_utf8_slice(rest.view_of()) ?? "") == "{\"c\":"
+}

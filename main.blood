@@ -1,0 +1,523 @@
+/// btadd — a zero-dependency Blood client for the tadd terminal daemon (Unix socket JSON-RPC).
+namespace btadd
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+btadd — drive the tadd terminal daemon from the command line (Blood, zero dependencies)
+
+Usage:
+  btadd [--sock PATH] [--session S] [--pane N] <command> [args]
+
+Commands:
+  ping                         check the daemon
+  list                         list sessions
+  snap [--scrollback]          print the pane's screen text (or scrollback + screen)
+  send TEXT                    type TEXT into the pane (no Enter)
+  send-line TEXT               type TEXT and press Enter
+  blocks [--limit N]           list command blocks (newest first)
+  block ID                     one command block with its output
+  search QUERY [--limit N]     search pane output (scrollback + screen)
+  run CMD [--timeout MS]       run CMD in the pane, wait for its block, print output, exit with its code
+  help | --version
+
+Options:
+  --json                       print the raw tadd JSON payload
+  --sock PATH                  daemon socket (default $$TADD_SOCK, $$XDG_RUNTIME_DIR/tadd/tadd.sock,
+                               /tmp/tadd-<uid>/tadd.sock)
+  --session S                  session name (default main)
+  --pane N                     pane id (default 0)
+  --timeout MS                 run timeout (default 120000)
+"""
+
+/// What a command produced: text for stdout and the process exit code.
+struct Done {
+    text: str,
+    code: u8,
+}
+
+struct Opts {
+    sock: str,
+    session: str,
+    pane: Option<u64>,
+    command: str,
+    args: Vec<str>,
+    limit: Option<u64>,
+    timeout_ms: Option<u64>,
+    json: bool,
+    scrollback: bool,
+}
+
+fn default_opts() -> Opts {
+    Opts {
+        sock: "",
+        session: "main",
+        pane: .None,
+        command: "",
+        args: Vec.new<str>(),
+        limit: .None,
+        timeout_ms: .None,
+        json: false,
+        scrollback: false,
+    }
+}
+
+fn parse_number(flag: str, value: str) -> Result<u64, Fail> {
+    try {
+        .Ok(std.num.parse_u64(value)?)
+    } catch {
+        std.Malformed { .. } => .Err(fail_msg("$flag expects a number, got '$value'")),
+        std.Overflow { .. } => .Err(fail_msg("$flag value '$value' is too large")),
+    }
+}
+
+fn parse_args(args: Vec<str>, env_sock: str) -> Result<Opts, Fail> {
+    let o = default_opts()
+    o.sock = env_sock.clone()
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--sock" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--sock needs a path"))
+            }
+            o.sock = args[i + 1].clone()
+            i += 2
+        } else if a == "--session" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--session needs a name"))
+            }
+            o.session = args[i + 1].clone()
+            i += 2
+        } else if a == "--pane" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--pane needs a number"))
+            }
+            match parse_number("--pane", args[i + 1]) {
+                .Ok(v) => { o.pane = .Some(v) }
+                .Err(e) => { return .Err(e) }
+            }
+            i += 2
+        } else if a == "--limit" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--limit needs a number"))
+            }
+            match parse_number("--limit", args[i + 1]) {
+                .Ok(v) => { o.limit = .Some(v) }
+                .Err(e) => { return .Err(e) }
+            }
+            i += 2
+        } else if a == "--timeout" {
+            if i + 1 >= args.len() {
+                return .Err(fail_msg("--timeout needs milliseconds"))
+            }
+            match parse_number("--timeout", args[i + 1]) {
+                .Ok(v) => { o.timeout_ms = .Some(v) }
+                .Err(e) => { return .Err(e) }
+            }
+            i += 2
+        } else if a == "--json" {
+            o.json = true
+            i += 1
+        } else if a == "--scrollback" {
+            o.scrollback = true
+            i += 1
+        } else if a == "--help" || a == "-h" {
+            o.command = "help"
+            i += 1
+        } else if a == "--version" || a == "-V" {
+            o.command = "version"
+            i += 1
+        } else if a.starts_with("--") {
+            return .Err(fail_msg("unknown option $a (try: btadd help)"))
+        } else if o.command.is_empty() {
+            o.command = a
+            i += 1
+        } else {
+            o.args.push(a)
+            i += 1
+        }
+    }
+    .Ok(o)
+}
+
+fn pane_id(o: Opts) -> u64 {
+    match o.pane {
+        .Some(p) => p,
+        .None => 0,
+    }
+}
+
+fn session_param(o: Opts) -> str {
+    "\"session\":${q(o.session)}"
+}
+
+fn args_text(o: Opts) -> str {
+    std.text.join(o.args, " ")
+}
+
+/// `"data":[104,105,13]` — the daemon takes raw PTY bytes as a JSON array.
+fn data_param(text: str, enter: bool) -> str {
+    let bytes = std.bytes.of_str(text)
+    let arr = "\"data\":["
+    let i: u64 = 0
+    while i < bytes.len() {
+        if i > 0 {
+            arr.push(",")
+        }
+        arr.push("${bytes[i]}")
+        i += 1
+    }
+    if enter {
+        if bytes.len() > 0 {
+            arr.push(",")
+        }
+        arr.push("13")
+    }
+    arr.push("]")
+    arr
+}
+
+fn send_input(conn: Conn, o: Opts, text: str, enter: bool) -> Result<str, Fail> needs { std.os.Libc } {
+    let params = "{${session_param(o)},\"pane\":${pane_id(o)},${data_param(text, enter)}}"
+    call(conn, "input", params)
+}
+
+fn cmd_list(conn: Conn, o: Opts) -> Result<Done, Fail> needs { std.os.Libc } {
+    match call(conn, "session.list", "{}") {
+        .Ok(data) => if o.json {
+            .Ok(Done { text: "${data}\n", code: 0 })
+        } else {
+            match parse_sessions(data) {
+                .Ok(rows) => .Ok(Done { text: render_sessions(rows), code: 0 }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn cmd_blocks(conn: Conn, o: Opts) -> Result<Done, Fail> needs { std.os.Libc } {
+    let params = "{${session_param(o)}"
+    match o.limit {
+        .Some(n) => { params.push(",\"limit\":$n") }
+        .None => (),
+    }
+    match o.pane {
+        .Some(p) => { params.push(",\"pane\":$p") }
+        .None => (),
+    }
+    params.push("}")
+    match call(conn, "blocks.list", params) {
+        .Ok(data) => if o.json {
+            .Ok(Done { text: "${data}\n", code: 0 })
+        } else {
+            match parse_blocks(data) {
+                .Ok(rows) => .Ok(Done { text: render_blocks(rows), code: 0 }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn cmd_block(conn: Conn, o: Opts) -> Result<Done, Fail> needs { std.os.Libc } {
+    if o.args.len() == 0 {
+        return .Err(fail_msg("block needs an id (for example p0-b1)"))
+    }
+    let id: str = o.args[0].clone()
+    let params = "{${session_param(o)},\"id\":${q(id)}}"
+    match call(conn, "block.get", params) {
+        .Ok(data) => if o.json {
+            .Ok(Done { text: "${data}\n", code: 0 })
+        } else {
+            match parse_block_detail(data) {
+                .Ok(d) => {
+                    let text = render_block_detail(d)
+                    if !text.ends_with("\n") {
+                        text.push("\n")
+                    }
+                    .Ok(Done { text: text, code: 0 })
+                }
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn cmd_snapshot(conn: Conn, o: Opts) -> Result<Done, Fail> needs { std.os.Libc } {
+    let sb: str = if o.scrollback { "true" } else { "false" }
+    let params = "{${session_param(o)},\"pane\":${pane_id(o)},\"scrollback\":${sb}}"
+    match call(conn, "snapshot", params) {
+        .Ok(data) => if o.json {
+            .Ok(Done { text: "${data}\n", code: 0 })
+        } else if o.scrollback {
+            match scrollback_text(data) {
+                .Ok(t) => .Ok(Done { text: t, code: 0 }),
+                .Err(e) => .Err(e),
+            }
+        } else {
+            match frame_text(data) {
+                .Ok(t) => {
+                    let text = t
+                    text.push("\n")
+                    .Ok(Done { text: text, code: 0 })
+                }
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn cmd_search(conn: Conn, o: Opts) -> Result<Done, Fail> needs { std.os.Libc } {
+    if o.args.len() == 0 {
+        return .Err(fail_msg("search needs a query"))
+    }
+    let query: str = o.args[0].clone()
+    let params = "{${session_param(o)},\"query\":${q(query)}"
+    match o.limit {
+        .Some(n) => { params.push(",\"limit\":$n") }
+        .None => (),
+    }
+    match o.pane {
+        .Some(p) => { params.push(",\"pane\":$p") }
+        .None => (),
+    }
+    params.push("}")
+    match call(conn, "search", params) {
+        .Ok(data) => if o.json {
+            .Ok(Done { text: "${data}\n", code: 0 })
+        } else {
+            match parse_search(data) {
+                .Ok(rows) => .Ok(Done { text: render_search(rows), code: 0 }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The prompt block waiting for input: `running == true` and an empty `cmd`.
+fn prompt_block(conn: Conn, o: Opts) -> Result<Option<str>, Fail> needs { std.os.Libc } {
+    let params = "{${session_param(o)},\"pane\":${pane_id(o)},\"limit\":5}"
+    match call(conn, "blocks.list", params) {
+        .Ok(data) => match parse_blocks(data) {
+            .Ok(rows) => {
+                for r in rows {
+                    if r.running && r.cmd.is_empty() {
+                        return .Ok(.Some(r.id.clone()))
+                    }
+                }
+                .Ok(.None)
+            }
+            .Err(e) => .Err(e),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+fn cmd_run(conn: Conn, o: Opts) -> Result<Done, Fail> needs { std.os.Libc, std.sys.Clock } {
+    if o.args.len() == 0 {
+        return .Err(fail_msg("run needs a command"))
+    }
+    let cmd_text: str = args_text(o)
+    let bid: str = match prompt_block(conn, o) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => {
+            return .Err(fail_msg("session '${o.session}' has no waiting prompt block: the pane shell needs shell integration (source shell/tadd.bash) and a prompt"))
+        }
+        .Err(e) => { return .Err(e) }
+    }
+    match send_input(conn, o, cmd_text, true) {
+        .Ok(_) => (),
+        .Err(e) => { return .Err(e) }
+    }
+    let timeout_ms: u64 = match o.timeout_ms {
+        .Some(v) => v,
+        .None => 120_000,
+    }
+    let start: u64 = std.perf.now_ns()
+    let params = "{${session_param(o)},\"id\":${q(bid)}}"
+    let polls: u64 = 0
+    loop {
+        polls += 1
+        std.time.sleep(std.time.millis(20))
+        match call(conn, "block.get", params) {
+            .Ok(data) => match parse_block_detail(data) {
+                .Ok(d) => {
+                    if !d.row.running {
+                        let code: u8 = match d.row.exit_code {
+                            .Some(c) => {
+                                if c < 0 {
+                                    128u8
+                                } else if c > 255 {
+                                    1u8
+                                } else {
+                                    c.to_u8()
+                                }
+                            }
+                            .None => 0u8,
+                        }
+                        let text = d.output.clone()
+                        if !text.is_empty() && !text.ends_with("\n") {
+                            text.push("\n")
+                        }
+                        return .Ok(Done { text: text, code: code })
+                    }
+                }
+                .Err(e) => { return .Err(e) }
+            },
+            .Err(e) => { return .Err(e) }
+        }
+        let now: u64 = std.perf.now_ns()
+        if (now - start) / 1_000_000 >= timeout_ms {
+            return .Err(fail_msg("timed out after ${timeout_ms} ms waiting for block ${bid} (cmd: ${cmd_text})"))
+        }
+    }
+}
+
+fn run_command(o: Opts) -> Result<Done, Fail> needs { std.os.Libc, std.sys.Clock, std.sys.Env } {
+    if o.command == "help" {
+        return .Ok(Done { text: USAGE, code: 0 })
+    }
+    if o.command == "version" {
+        return .Ok(Done { text: "btadd ${VERSION}\n", code: 0 })
+    }
+    if o.command.is_empty() {
+        return .Err(fail_msg("no command (try: btadd help)"))
+    }
+    let sock: str = if o.sock.is_empty() { default_sock() } else { o.sock.clone() }
+    let conn: Conn = match connect(sock) {
+        .Ok(c) => c,
+        .Err(e) => { return .Err(e) }
+    }
+    let result: Result<Done, Fail> = if o.command == "ping" {
+        match call(conn, "ping", "{}") {
+            .Ok(data) => if o.json {
+                .Ok(Done { text: "${data}\n", code: 0 })
+            } else {
+                .Ok(Done { text: "pong\n", code: 0 })
+            },
+            .Err(e) => .Err(e),
+        }
+    } else if o.command == "list" {
+        cmd_list(conn, o)
+    } else if o.command == "blocks" {
+        cmd_blocks(conn, o)
+    } else if o.command == "block" {
+        cmd_block(conn, o)
+    } else if o.command == "snap" {
+        cmd_snapshot(conn, o)
+    } else if o.command == "search" {
+        cmd_search(conn, o)
+    } else if o.command == "send" || o.command == "send-line" {
+        let enter: bool = o.command == "send-line"
+        match send_input(conn, o, args_text(o), enter) {
+            .Ok(data) => if o.json {
+                .Ok(Done { text: "${data}\n", code: 0 })
+            } else {
+                .Ok(Done { text: "", code: 0 })
+            },
+            .Err(e) => .Err(e),
+        }
+    } else if o.command == "run" {
+        cmd_run(conn, o)
+    } else {
+        .Err(fail_msg("unknown command '${o.command}' (try: btadd help)"))
+    }
+    close(move conn)
+    result
+}
+
+fn emit(text: str) -> u8 needs { std.sys.Stdio } {
+    if text.is_empty() {
+        return 0u8
+    }
+    try {
+        std.sys.Stdio.write_out(text)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+fn env_sock() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("TADD_SOCK") {
+        .Some(v) => if v.is_empty() { "" } else { v.trim() },
+        .None => "",
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.os.Libc, std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        let o: Opts = match parse_args(args, env_sock()) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btadd: ${msg.message}")
+                return 2u8
+            }
+        }
+        match run_command(o) {
+            .Ok(done) => {
+                let _ = emit(done.text)
+                done.code
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("btadd: ${msg.message}")
+                1u8
+            }
+        }
+    }
+}
+
+fn list_of(xs: [str]) -> Vec<str> {
+    xs.to_vec()
+}
+
+fn must_parse(args: Vec<str>) -> Opts {
+    match parse_args(args, "") {
+        .Ok(v) => v,
+        .Err(_) => default_opts(),
+    }
+}
+
+test "parse_args reads global flags and command arguments" {
+    let o: Opts = must_parse(list_of(["--sock", "/tmp/x.sock", "--session", "agent", "--pane", "2", "run", "echo", "hi", "--timeout", "5000"]))
+    assert o.sock == "/tmp/x.sock"
+    assert o.session == "agent"
+    assert o.pane == .Some(2)
+    assert o.command == "run"
+    assert o.args.len() == 2
+    assert o.args[0] == "echo"
+    assert o.args[1] == "hi"
+    assert o.timeout_ms == .Some(5000)
+}
+
+test "parse_args rejects unknown options and missing values" {
+    assert parse_args(list_of(["--nope"]), "").is_err()
+    assert parse_args(list_of(["--session"]), "").is_err()
+    assert parse_args(list_of(["--pane", "x"]), "").is_err()
+}
+
+test "data_param encodes text bytes and Enter" {
+    assert data_param("hi", false) == "\"data\":[104,105]"
+    assert data_param("hi", true) == "\"data\":[104,105,13]"
+    assert data_param("", true) == "\"data\":[13]"
+}
+
+test "args_text joins arguments with spaces" {
+    let o = default_opts()
+    o.args.push("echo".clone())
+    o.args.push("hello world".clone())
+    assert args_text(o) == "echo hello world"
+}
+
+test "run_command reports a missing command" {
+    provide { std.os.Libc, std.sys.Host } {
+        let o = default_opts()
+        assert run_command(o).is_err()
+    }
+}

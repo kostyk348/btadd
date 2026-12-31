@@ -1,0 +1,309 @@
+/// btadd formatting: parse tadd payloads (sessions, blocks, snapshots, search) and render text.
+namespace btadd
+
+/// `tadd_vt::attrs::WIDE_CONT`: the right-hand cell of a double-width character.
+pub const WIDE_CONT: u64 = 512u64
+
+pub struct BlockRow {
+    pub id: str,
+    pub pane: u64,
+    pub cmd: str,
+    pub exit_code: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub running: bool,
+    pub output_lines: u64,
+}
+
+pub struct BlockDetail {
+    pub row: BlockRow,
+    pub output: str,
+}
+
+pub struct SessionRow {
+    pub name: str,
+    pub cols: u64,
+    pub rows: u64,
+    pub alive: bool,
+    pub pid: i64,
+    pub shell: str,
+    pub title: str,
+    pub panes: u64,
+}
+
+pub struct SearchRow {
+    pub pane: u64,
+    pub line: u64,
+    pub text: str,
+    pub scrollback: bool,
+}
+
+const BAD_BLOCKS: str = "tadd sent an unexpected blocks payload"
+const BAD_SNAPSHOT: str = "tadd sent an unexpected snapshot payload"
+
+fn parse_block_row(c: std.json.Cursor) -> Result<BlockRow, Fail> {
+    try {
+        .Ok(BlockRow {
+            id: c.opt_str("id")? ?? "",
+            pane: c.opt_u64("pane")? ?? 0,
+            cmd: c.opt_str("cmd")? ?? "",
+            exit_code: c.opt_i64("exit_code")?,
+            duration_ms: c.opt_u64("duration_ms")?,
+            running: c.opt_bool("running")? ?? false,
+            output_lines: c.opt_u64("output_lines")? ?? 0,
+        })
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg(BAD_BLOCKS)),
+    }
+}
+
+/// `blocks.list` payload: `{"blocks":[...],"total":N}`.
+pub fn parse_blocks(data: str) -> Result<Vec<BlockRow>, Fail> {
+    try {
+        let c = std.json.Cursor.new(data)
+        let arr = c.field("blocks")?
+        let rows = Vec.new<BlockRow>()
+        while (arr.next_elem()?) is .Some(el) {
+            rows.push(parse_block_row(el)?)
+        }
+        .Ok(rows)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg(BAD_BLOCKS)),
+    }
+}
+
+/// `block.get` payload: the block fields plus `output`.
+pub fn parse_block_detail(data: str) -> Result<BlockDetail, Fail> {
+    try {
+        let c = std.json.Cursor.new(data)
+        let row = parse_block_row(c)?
+        .Ok(BlockDetail {
+            row: row,
+            output: c.opt_str("output")? ?? "",
+        })
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg(BAD_BLOCKS)),
+    }
+}
+
+/// `session.list` payload: `{"sessions":[...]}`.
+pub fn parse_sessions(data: str) -> Result<Vec<SessionRow>, Fail> {
+    try {
+        let c = std.json.Cursor.new(data)
+        let arr = c.field("sessions")?
+        let rows = Vec.new<SessionRow>()
+        while (arr.next_elem()?) is .Some(el) {
+            rows.push(SessionRow {
+                name: el.opt_str("name")? ?? "",
+                cols: el.opt_u64("cols")? ?? 0,
+                rows: el.opt_u64("rows")? ?? 0,
+                alive: el.opt_bool("alive")? ?? false,
+                pid: el.opt_i64("pid")? ?? 0,
+                shell: el.opt_str("shell")? ?? "",
+                title: el.opt_str("title")? ?? "",
+                panes: el.opt_u64("panes")? ?? 0,
+            })
+        }
+        .Ok(rows)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("tadd sent an unexpected session list payload")),
+    }
+}
+
+/// `search` payload: `{"matches":[{"pane","line","text","scrollback"}],"total":N}`.
+pub fn parse_search(data: str) -> Result<Vec<SearchRow>, Fail> {
+    try {
+        let c = std.json.Cursor.new(data)
+        let arr = c.field("matches")?
+        let rows = Vec.new<SearchRow>()
+        while (arr.next_elem()?) is .Some(el) {
+            rows.push(SearchRow {
+                pane: el.opt_u64("pane")? ?? 0,
+                line: el.opt_u64("line")? ?? 0,
+                text: el.opt_str("text")? ?? "",
+                scrollback: el.opt_bool("scrollback")? ?? false,
+            })
+        }
+        .Ok(rows)
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg("tadd sent an unexpected search payload")),
+    }
+}
+
+/// Plain text of a `snapshot` payload: cell rows joined by `\n`, trailing blanks trimmed.
+pub fn frame_text(data: str) -> Result<str, Fail> {
+    try {
+        let c = std.json.Cursor.new(data)
+        let frame = c.field("frame")?
+        let cols: u64 = frame.opt_u64("cols")? ?? 0
+        if cols == 0 {
+            return .Ok("")
+        }
+        let cells = frame.field("cells")?
+        let lines = Vec.new<str>()
+        let row = ""
+        let col: u64 = 0
+        while (cells.next_elem()?) is .Some(cell) {
+            let ch: str = cell.opt_str("ch")? ?? " "
+            let attrs: u64 = cell.opt_u64("a")? ?? 0
+            if (attrs & WIDE_CONT) == 0u64 {
+                row.push(ch)
+            }
+            col += 1
+            if col >= cols {
+                lines.push(std.text.trim_end(row))
+                row = ""
+                col = 0
+            }
+        }
+        if !row.is_empty() {
+            lines.push(std.text.trim_end(row))
+        }
+        let keep: u64 = lines.len()
+        while keep > 0 && lines[keep - 1].is_empty() {
+            keep -= 1
+        }
+        .Ok(std.text.join(lines.slice(0, keep), "\n"))
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg(BAD_SNAPSHOT)),
+    }
+}
+
+/// `scrollback_text` of a snapshot taken with `scrollback: true`.
+pub fn scrollback_text(data: str) -> Result<str, Fail> {
+    try {
+        let c = std.json.Cursor.new(data)
+        .Ok(c.opt_str("scrollback_text")? ?? "")
+    } catch {
+        std.json.Bad { .. } => .Err(fail_msg(BAD_SNAPSHOT)),
+    }
+}
+
+fn one_line(s: str, max: u64) -> str {
+    let flat = s.replace("\n", " ").replace("\t", " ")
+    let trimmed = flat.trim()
+    if trimmed.len() <= max {
+        return trimmed
+    }
+    let cut: u64 = trimmed.floor_char_boundary(max)
+    let out: str = trimmed[0..cut].clone()
+    out.push("…")
+    out
+}
+
+pub fn render_blocks(rows: Vec<BlockRow>) -> str {
+    let out = ""
+    for r in rows {
+        let exit_s: str = match r.exit_code {
+            .Some(c) => "$c",
+            .None => "-",
+        }
+        let dur_s: str = match r.duration_ms {
+            .Some(d) => "${d}ms",
+            .None => "-",
+        }
+        out.push("${r.id}\t${r.pane}\t${exit_s}\t${dur_s}\t${one_line(r.cmd, 80)}\n")
+    }
+    out
+}
+
+pub fn render_block_detail(d: BlockDetail) -> str {
+    let r = d.row
+    let exit_s: str = match r.exit_code {
+        .Some(c) => "$c",
+        .None => "-",
+    }
+    let dur_s: str = match r.duration_ms {
+        .Some(v) => "${v}ms",
+        .None => "-",
+    }
+    let running_s: str = if r.running { "true" } else { "false" }
+    let out = ""
+    out.push("id: ${r.id}\n")
+    out.push("pane: ${r.pane}\n")
+    out.push("cmd: ${r.cmd}\n")
+    out.push("exit: ${exit_s}\n")
+    out.push("duration_ms: ${dur_s}\n")
+    out.push("running: ${running_s}\n")
+    out.push("output_lines: ${r.output_lines}\n")
+    out.push("--- output ---\n")
+    out.push(d.output)
+    out
+}
+
+pub fn render_sessions(rows: Vec<SessionRow>) -> str {
+    let out = ""
+    for s in rows {
+        let alive_s: str = if s.alive { "alive" } else { "dead" }
+        out.push("${s.name}\t${s.cols}x${s.rows}\t${alive_s}\tpid=${s.pid}\t${s.shell}\t${s.title}\tpanes=${s.panes}\n")
+    }
+    out
+}
+
+pub fn render_search(rows: Vec<SearchRow>) -> str {
+    let out = ""
+    for m in rows {
+        out.push("${m.pane}\t${m.line}\t${m.text}\n")
+    }
+    out
+}
+
+test "parse_blocks reads a blocks.list payload" {
+    let data = "{\"blocks\":[{\"id\":\"p0-b3\",\"pane\":0,\"cmd\":\"echo hi\",\"exit_code\":0,\"duration_ms\":42,\"running\":false,\"output_lines\":1},{\"id\":\"p0-b4\",\"pane\":0,\"cmd\":\"\",\"exit_code\":null,\"running\":true}],\"total\":2}"
+    let rows: Vec<BlockRow> = parse_blocks(data)?
+    assert rows.len() == 2
+    assert rows[0].id == "p0-b3"
+    assert rows[0].exit_code == .Some(0)
+    assert rows[0].duration_ms == .Some(42)
+    assert !rows[0].running
+    assert rows[1].running
+    assert rows[1].exit_code == .None
+}
+
+test "parse_block_detail reads output" {
+    let d: BlockDetail = parse_block_detail("{\"id\":\"p0-b1\",\"pane\":0,\"cmd\":\"ls\",\"exit_code\":0,\"running\":false,\"output\":\"a\\nb\"}")?
+    assert d.row.id == "p0-b1"
+    assert d.output == "a\nb"
+}
+
+test "parse_sessions reads a session.list payload" {
+    let rows: Vec<SessionRow> = parse_sessions("{\"sessions\":[{\"name\":\"main\",\"cols\":120,\"rows\":32,\"alive\":true,\"pid\":42,\"shell\":\"/bin/bash\",\"title\":\"bash\",\"panes\":2}]}")?
+    assert rows.len() == 1
+    assert rows[0].name == "main"
+    assert rows[0].cols == 120
+    assert rows[0].alive
+    assert rows[0].panes == 2
+}
+
+test "frame_text joins cells by columns and trims trailing blanks" {
+    let data = "{\"frame\":{\"cols\":4,\"rows\":2,\"cells\":[{\"ch\":\"h\",\"a\":0},{\"ch\":\"i\",\"a\":0},{\"ch\":\" \",\"a\":0},{\"ch\":\" \",\"a\":0},{\"ch\":\"x\",\"a\":0},{\"ch\":\" \",\"a\":0},{\"ch\":\" \",\"a\":0},{\"ch\":\" \",\"a\":0}]}}"
+    assert frame_text(data) == .Ok("hi\nx")
+}
+
+test "frame_text skips the continuation cell of a wide character" {
+    let data = "{\"frame\":{\"cols\":4,\"rows\":1,\"cells\":[{\"ch\":\"中\",\"a\":256},{\"ch\":\" \",\"a\":512},{\"ch\":\"a\",\"a\":0},{\"ch\":\" \",\"a\":0}]}}"
+    assert frame_text(data) == .Ok("中a")
+}
+
+test "frame_text of an all-blank screen is empty" {
+    let data = "{\"frame\":{\"cols\":2,\"rows\":1,\"cells\":[{\"ch\":\" \",\"a\":0},{\"ch\":\" \",\"a\":0}]}}"
+    assert frame_text(data) == .Ok("")
+}
+
+test "one_line flattens newlines and truncates on a character boundary" {
+    assert one_line("a\nb\tc", 80) == "a b c"
+    let long = one_line("abcdefghij", 4)
+    assert long == "abcd…"
+}
+
+test "render_blocks formats exit and duration" {
+    let rows = list_blocks()
+    let text = render_blocks(rows)
+    assert text == "p0-b1\t0\t0\t42ms\techo hi\np0-b2\t0\t-\t-\t\n"
+}
+
+fn list_blocks() -> Vec<BlockRow> {
+    let rows = Vec.new<BlockRow>()
+    rows.push(BlockRow { id: "p0-b1", pane: 0, cmd: "echo hi", exit_code: .Some(0), duration_ms: .Some(42), running: false, output_lines: 1 })
+    rows.push(BlockRow { id: "p0-b2", pane: 0, cmd: "", exit_code: .None, duration_ms: .None, running: true, output_lines: 0 })
+    rows
+}

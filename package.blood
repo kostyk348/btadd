@@ -1,0 +1,6 @@
+Package {
+    name: "btadd"
+    version: "0.1.0"
+    entry: "btadd.main"
+    ffi: Ffi {}
+}
