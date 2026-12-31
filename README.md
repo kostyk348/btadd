@@ -2,7 +2,9 @@
 
 <p align="center"><img src="docs/banner.svg" alt="btadd" width="100%"></p>
 
-<p align="center"><img src="docs/badge-blood.svg" alt="Blood 0.0.28"> <img src="docs/badge-license.svg" alt="MITPA-1.3"> <img src="docs/badge-deps.svg" alt="std only"></p>
+<p align="center"><img src="docs/badge-blood.svg" alt="Blood 0.0.28"> <img src="docs/badge-version.svg" alt="version 0.1.0"> <img src="docs/badge-license.svg" alt="MITPA-1.3"> <img src="docs/badge-deps.svg" alt="std only"> <img src="docs/badge-tests.svg" alt="tests green"></p>
+
+<p align="center"><img src="docs/deck.svg" alt="btadd deck" width="100%"></p>
 
 # btadd
 
