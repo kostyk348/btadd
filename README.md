@@ -10,6 +10,12 @@
 
 `btadd` is a single 0.5 MB native binary that speaks the tadd daemon's line-delimited JSON-RPC over its Unix socket. It can run a command in a pane, wait for the shell-integration block to finish, print the captured output and exit with the command's own exit code — plus sessions, snapshots, block journal, search and raw input.
 
+## Demo
+
+<p align="center"><img src="docs/demo.svg" alt="btadd terminal demo" width="100%"></p>
+
+<p align="center"><img src="docs/flow.svg" alt="btadd pipeline" width="100%"></p>
+
 ## Why
 
 - **Agent terminal without Python.** `btadd run 'cargo test'` is the whole loop: find the waiting prompt block, send the line, poll `block.get`, print `output`, exit with `exit_code`.
